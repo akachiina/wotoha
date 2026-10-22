@@ -42,6 +42,20 @@ DEFAULT_USER_AGENT = (
 HTML_INVALID_DESCRIPTOR = -1
 HTML_NO_RESULT = -5
 
+# AidokuError::error_code() values a source export returns as a negative i32
+# (aidoku-rs crates/lib/src/imports/error.rs; -1 is only the read-failure
+# fallback of the register_source! macro)
+AIDOKU_ERROR_CODES = {
+    -2: "Unimplemented",
+    -3: "RequestError",
+    -4: "HtmlError",
+    -5: "JsError",
+    -6: "CanvasError",
+    -7: "Utf8Error",
+    -8: "JsonParseError",
+    -9: "DeserializeError",
+}
+
 
 _sigint_depth = 0
 
@@ -206,33 +220,61 @@ class AidokuRuntime:
             raise AidokuSourceError(f"memory write failed at {offset}+{len(data)}")
 
     def _read_result_raw(self, ptr: int) -> bytes:
-        """Read a [len:i32][cap:i32][bytes] result buffer returned by the source."""
+        """Reads a result buffer returned by a source export.
+
+        aidoku-rs macros (__handle_result/__handle_error) write:
+        - Ok:      [len_total:i32][cap:i32][postcard payload from +8]
+        - Message: [tag=-1:i32][cap:i32][len_total:i32][message from +12],
+          where len_total includes the 12-byte header, so the real message is
+          len_total-12 bytes (reading the capacity slot as the message length
+          leaked up to 12 bytes of adjacent heap into the error text).
+        Negative return values are AidokuError enum codes."""
         if ptr < 0:
-            if ptr == -2:
-                raise AidokuSourceError("Unimplemented (source returned -2)")
-            if ptr == -3:
-                raise AidokuSourceError("RequestError (source returned -3)")
-            raise AidokuSourceError(f"source returned error pointer {ptr}")
+            self._raise_error_ptr(ptr)
         header = self._mem_read(ptr, 12)
         tag = int.from_bytes(header[0:4], "little", signed=True)
         length = int.from_bytes(header[4:8], "little", signed=True)
         if tag == -1:
-            msg = self._mem_read(ptr + 12, length).decode("utf-8", "replace")
-            raise AidokuSourceError(f"source error: {msg}")
+            self._raise_message_error(ptr, header)
         payload = self._mem_read(ptr + 8, length)
         self._free_result(ptr)
         return payload
 
     def _read_result_nofree(self, ptr: int) -> bytes:
-        """Reads a [len][cap][bytes] buffer without freeing it (for buffers
-        passed as arguments by the source, which own them)."""
+        """Reads a result buffer without freeing it (for buffers
+        passed as arguments by the source, which own them). Same layout as
+        _read_result_raw."""
         header = self._mem_read(ptr, 12)
         tag = int.from_bytes(header[0:4], "little", signed=True)
         length = int.from_bytes(header[4:8], "little", signed=True)
         if tag == -1:
-            msg = self._mem_read(ptr + 12, length).decode("utf-8", "replace")
-            raise AidokuSourceError(f"source error: {msg}")
+            self._raise_message_error(ptr, header)
         return self._mem_read(ptr + 8, length)
+
+    def _raise_message_error(self, ptr: int, header: bytes) -> None:
+        """Raises AidokuSourceError for a Message error buffer.
+
+        aidoku-rs __handle_error(AidokuError::Message) writes
+        [tag=-1][capacity][len_total][message bytes], where len_total counts
+        the 12-byte header itself; the message occupies len_total-12 bytes."""
+        total_len = int.from_bytes(header[8:12], "little", signed=True)
+        msg_len = max(0, total_len - 12)
+        msg = self._mem_read(ptr + 12, msg_len).decode("utf-8", "replace")
+        raise AidokuSourceError(f"source error: {msg}")
+
+    def _raise_error_ptr(self, ptr: int) -> None:
+        """Raises for a negative i32 a source export returned (an
+        AidokuError::error_code, or the -1 fallback when reading an argument
+        descriptor failed)."""
+        if ptr == -5:
+            raise AidokuSourceError(
+                "source error: JsError (the source needs a JavaScript/webview "
+                "runtime, which this CLI does not provide)"
+            )
+        name = AIDOKU_ERROR_CODES.get(ptr)
+        if name:
+            raise AidokuSourceError(f"source error: {name} ({ptr})")
+        raise AidokuSourceError(f"source returned error code {ptr}")
 
     def _free_result(self, ptr: int) -> None:
         try:
@@ -449,6 +491,29 @@ class AidokuRuntime:
         # defaults ------------------------------------------------------- #
         add("defaults", "get", [i32, i32], [i32], self._h_defaults_get)
         add("defaults", "set", [i32, i32, i32, i32], [i32], self._h_defaults_set)
+
+        # js ------------------------------------------------------------- #
+        # JavaScript/webview bridge of the official Aidoku app (aidoku-rs
+        # crates/lib/src/imports/js.rs). Sources that need a browser or webview
+        # to scrape (e.g. en.comix on comix.to) import these; the CLI has no JS
+        # engine, so they are registered as stubs that report JsError. This
+        # lets such sources instantiate and fail later with a readable
+        # "JsError" message instead of crashing at boot with
+        # "unknown import: js:webview_load_html has not been defined".
+        add("js", "context_create", [], [i32], lambda: -1)
+        add("js", "context_eval", [i32] * 3, [i32], lambda *_: -2)
+        add("js", "context_eval_async", [i32] * 3, [i32], lambda *_: -2)
+        add("js", "context_get", [i32] * 3, [i32], lambda *_: -2)
+        add("js", "webview_create", [], [i32], lambda: -1)
+        add("js", "webview_set_rule_list", [i32] * 3, [i32], lambda *_: -2)
+        add("js", "webview_load", [i32] * 2, [i32], lambda *_: -2)
+        add("js", "webview_load_html", [i32] * 5, [i32], lambda *_: -2)
+        add("js", "webview_wait_for_load", [i32], [i32], lambda *_: -2)
+        add("js", "webview_eval", [i32] * 3, [i32], lambda *_: -2)
+        add("js", "webview_eval_async", [i32] * 3, [i32], lambda *_: -2)
+        add("js", "webview_add_user_script", [i32] * 5, [i32], lambda *_: -2)
+        add("js", "webview_get_cookies", [i32], [i32], lambda *_: -2)
+        add("js", "webview_delete_cookie", [i32] * 7, [i32], lambda *_: -2)
 
     # -- std handlers -------------------------------------------------- #
 

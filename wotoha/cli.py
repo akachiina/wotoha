@@ -456,7 +456,7 @@ def cmd_search(args) -> None:
                     m["repo"] = repo_of(sid)
                 results.extend(data["mangaList"])
             except Exception as e:  # noqa: BLE001
-                failed.append((sid, str(e)[:80]))
+                failed.append((sid, str(e)[:200]))
                 log.debug("source %s failed: %s", sid, e)
             finally:
                 progress.advance(task)
